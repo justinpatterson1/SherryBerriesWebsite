@@ -838,7 +838,7 @@ model ChatMessage {
 /// id "site"; a missing row means every setting is at its default.
 model SiteSettings {
   id              String   @id @default("site")
-  /// Seasonal decorations (e.g. snow from 1 Dec to 6 Jan). The dates decide
+  /// Seasonal decorations (e.g. falling mistletoe from 1 Dec to 6 Jan). The dates decide
   /// WHEN; this lets the owner turn them off entirely.
   seasonalEffects Boolean  @default(true)
   updatedAt       DateTime @updatedAt

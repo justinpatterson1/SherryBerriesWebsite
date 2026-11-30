@@ -44,9 +44,9 @@ export function SeasonalCard() {
         <div>
           <h2 className="font-display text-[22px] text-ink m-0">Seasonal effects</h2>
           <p className="font-sans text-[13px] leading-[1.6] text-ink-dim m-0 mt-1.5 max-w-[580px]">
-            Snow falls across the shop from 1 December to 6 January
+            Mistletoe falls across the shop from 1 December to 6 January
             {inSeason ? " — it's the season now." : "."} Shoppers can also hide it
-            themselves. Changes reach the shop within a minute.
+            themselves. Turning this off removes it for everyone. Changes reach the shop within a minute.
           </p>
           {error && <p className="font-sans text-[12px] text-pink m-0 mt-2">{error}</p>}
         </div>
