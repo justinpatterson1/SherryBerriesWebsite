@@ -14,6 +14,8 @@ import {
 } from "@/lib/checkout/bank-transfer";
 import { revalidateCatalog } from "@/lib/admin/revalidate";
 import { unlockDigitalDownloads } from "@/lib/checkout/digital-delivery";
+import { parsePage, parsePaymentFilter } from "@/lib/admin/list-filters";
+import { getPaymentsPage } from "@/lib/queries/admin-lists";
 import {
   sendPaymentConfirmedEmail,
   sendPaymentRejectedEmail,
@@ -31,6 +33,18 @@ import {
 
 function bad(error: string, status = 400) {
   return NextResponse.json({ error }, { status });
+}
+
+/** One page of the Payments queue: ?filter=review&page=2 */
+export async function GET(request: Request) {
+  const admin = await requireAdmin();
+  if (!admin) return bad("Admins only.", 403);
+  const params = new URL(request.url).searchParams;
+  const page = await getPaymentsPage({
+    filter: parsePaymentFilter(params.get("filter")),
+    page: parsePage(params.get("page")),
+  });
+  return NextResponse.json(page);
 }
 
 export async function PATCH(request: Request) {

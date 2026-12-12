@@ -21,7 +21,7 @@ export function OverviewView({
 }: {
   data: AdminData;
   orders: AdminOrder[];
-  onOpenOrder: (id: string) => void;
+  onOpenOrder: (order: AdminOrder) => void;
   onSeeAll: () => void;
   onSeePreorders: () => void;
 }) {
@@ -125,7 +125,7 @@ export function OverviewView({
               <li key={o.id}>
                 <button
                   type="button"
-                  onClick={() => onOpenOrder(o.id)}
+                  onClick={() => onOpenOrder(o)}
                   className="w-full flex items-center gap-4 py-3 px-4 rounded-xl text-left cursor-pointer transition-colors duration-150 hover:bg-white/[0.04] light:hover:bg-[rgba(26,13,18,0.04)]"
                 >
                   <span className="w-9 h-9 grid place-items-center rounded-full bg-gradient-to-br from-pink to-pink-deep text-white font-sans text-[11px] font-bold shrink-0">

@@ -12,6 +12,8 @@ import {
 import { prisma } from "@/lib/db";
 import { canMarkPaid } from "@/lib/checkout/payment-transitions";
 import { unlockDigitalDownloads } from "@/lib/checkout/digital-delivery";
+import { parseOrdersTab, parsePage } from "@/lib/admin/list-filters";
+import { getOrdersPage } from "@/lib/queries/admin-lists";
 import type {
   FulfillmentStatus,
   PaymentStatus,
@@ -31,6 +33,21 @@ const STATUS_TO_FULFILLMENT: Record<string, FulfillmentStatus> = {
   Delivered: "DELIVERED",
   Cancelled: "CANCELLED",
 };
+
+/** One page of the Orders tab: ?tab=Shipped&q=jane&page=2 */
+export async function GET(request: Request) {
+  const admin = await requireAdmin();
+  if (!admin) {
+    return NextResponse.json({ error: "Admins only." }, { status: 403 });
+  }
+  const params = new URL(request.url).searchParams;
+  const page = await getOrdersPage({
+    tab: parseOrdersTab(params.get("tab")),
+    query: params.get("q") ?? "",
+    page: parsePage(params.get("page")),
+  });
+  return NextResponse.json(page);
+}
 
 export async function PATCH(request: Request) {
   const admin = await requireAdmin();

@@ -8,6 +8,8 @@ import {
 } from "@/lib/admin/audit";
 import { prisma } from "@/lib/db";
 import type { ReturnStatus } from "@/generated/prisma/client";
+import { parsePage, parseReturnFilter } from "@/lib/admin/list-filters";
+import { getReturnsPage } from "@/lib/queries/admin-lists";
 
 // Actioning a customer's return request. Without this the requests would land
 // in a table nobody looks at — the same black hole the reviews feature fell
@@ -22,6 +24,18 @@ const TERMINAL: ReturnStatus[] = ["REJECTED", "REFUNDED"];
 
 function bad(error: string, status = 400) {
   return NextResponse.json({ error }, { status });
+}
+
+/** One page of the Returns queue: ?filter=open&page=2 */
+export async function GET(request: Request) {
+  const admin = await requireAdmin();
+  if (!admin) return bad("Admins only.", 403);
+  const params = new URL(request.url).searchParams;
+  const page = await getReturnsPage({
+    filter: parseReturnFilter(params.get("filter")),
+    page: parsePage(params.get("page")),
+  });
+  return NextResponse.json(page);
 }
 
 export async function PATCH(request: Request) {

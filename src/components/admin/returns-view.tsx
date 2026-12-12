@@ -1,8 +1,11 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import type { AdminReturn } from "@/lib/queries/admin";
-import { btnOutline, btnSolid, cardPadded } from "@/components/admin/shared";
+import type { ReturnsPage } from "@/lib/queries/admin-lists";
+import { ADMIN_PAGE_SIZE, type ReturnFilter } from "@/lib/admin/list-filters";
+import { btnOutline, btnSolid, cardPadded, Pagination } from "@/components/admin/shared";
+import { useAdminPage } from "@/components/admin/use-admin-page";
 
 // The queue for actioning customer return requests. Without this the requests
 // would sit in a table nobody opens — the mistake the reviews feature made.
@@ -32,39 +35,55 @@ const NEXT_STATUSES: Record<Status, Status[]> = {
   REFUNDED: [],
 };
 
-const FILTERS: { key: "open" | "all"; label: string }[] = [
+const FILTERS: { key: ReturnFilter; label: string }[] = [
   { key: "open", label: "Needs action" },
   { key: "all", label: "All" },
 ];
 
+const isOpen = (s: Status) => s === "REQUESTED" || s === "APPROVED";
+
 export function AdminReturnsView({
-  returns,
   onUpdate,
+  onOpenCount,
 }: {
-  returns: AdminReturn[];
-  onUpdate: (id: string, status: Status, resolution: string) => Promise<boolean>;
+  /** Resolve to the saved status and note, or null if it failed. */
+  onUpdate: (
+    id: string,
+    status: Status,
+    resolution: string,
+  ) => Promise<{ status: Status; resolution: string | null } | null>;
+  /** Reports the live open-request count, for the sidebar badge. */
+  onOpenCount: (count: number) => void;
 }) {
-  const [filter, setFilter] = useState<"open" | "all">("open");
+  const [filter, setFilter] = useState<ReturnFilter>("open");
+  const [page, setPage] = useState(1);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  const shown = useMemo(
-    () =>
-      filter === "open"
-        ? returns.filter((r) => r.status === "REQUESTED" || r.status === "APPROVED")
-        : returns,
-    [returns, filter],
+  const { data, loading, failed, reload, update } = useAdminPage<ReturnsPage>(
+    `/api/admin/returns?filter=${filter}&page=${page}`,
   );
+  const shown = data?.rows ?? [];
+  const openCount = data?.openCount ?? 0;
 
-  const openCount = returns.filter(
-    (r) => r.status === "REQUESTED" || r.status === "APPROVED",
-  ).length;
+  useEffect(() => {
+    if (data) onOpenCount(data.openCount);
+  }, [data, onOpenCount]);
 
   const act = async (r: AdminReturn, status: Status) => {
     setBusyId(r.id);
-    const ok = await onUpdate(r.id, status, draft[r.id] ?? "");
+    const saved = await onUpdate(r.id, status, draft[r.id] ?? "");
     setBusyId(null);
-    if (ok) setDraft((d) => ({ ...d, [r.id]: "" }));
+    if (!saved) return;
+    setDraft((d) => ({ ...d, [r.id]: "" }));
+    // Patched in place: an actioned request stays visible with its new status.
+    update((d) => ({
+      ...d,
+      openCount: d.openCount - (isOpen(r.status) && !isOpen(saved.status) ? 1 : 0),
+      rows: d.rows.map((x) =>
+        x.id === r.id ? { ...x, status: saved.status, resolution: saved.resolution } : x,
+      ),
+    }));
   };
 
   return (
@@ -86,7 +105,10 @@ export function AdminReturnsView({
               <button
                 key={f.key}
                 type="button"
-                onClick={() => setFilter(f.key)}
+                onClick={() => {
+                  setFilter(f.key);
+                  setPage(1);
+                }}
                 className={filter === f.key ? btnSolid : btnOutline}
               >
                 {f.label}
@@ -97,12 +119,21 @@ export function AdminReturnsView({
       </div>
 
       <div className={cardPadded}>
-        {shown.length === 0 ? (
+        {failed && !data ? (
+          <p className="font-sans text-[14px] text-ink-dim m-0">
+            Couldn&apos;t load returns.{" "}
+            <button type="button" onClick={reload} className="text-blush underline cursor-pointer bg-transparent border-0 p-0">
+              Try again
+            </button>
+          </p>
+        ) : !data ? (
+          <p className="font-sans text-[14px] text-ink-dim m-0">Loading returns…</p>
+        ) : shown.length === 0 ? (
           <p className="font-sans text-[14px] text-ink-dim m-0">
             {filter === "open" ? "No open requests." : "No return requests yet."}
           </p>
         ) : (
-          <div className="flex flex-col">
+          <div aria-busy={loading} className={"flex flex-col transition-opacity " + (loading ? "opacity-50" : "")}>
             {shown.map((r, i) => (
               <div
                 key={r.id}
@@ -180,6 +211,29 @@ export function AdminReturnsView({
           </div>
         )}
       </div>
+
+      {data && (
+        <Pagination
+          page={data.page}
+          pageCount={data.pageCount}
+          total={data.total}
+          pageSize={ADMIN_PAGE_SIZE}
+          noun="requests"
+          onPage={(p) => {
+            setPage(p);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          disabled={loading}
+        />
+      )}
+      {failed && data && (
+        <p className="font-sans text-[12px] text-pink m-0">
+          Couldn&apos;t load that page.{" "}
+          <button type="button" onClick={reload} className="text-blush underline cursor-pointer bg-transparent border-0 p-0">
+            Try again
+          </button>
+        </p>
+      )}
     </div>
   );
 }

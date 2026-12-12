@@ -9,8 +9,6 @@ import type {
   AdminOrderStatus,
   AdminProduct,
   AdminPromo,
-
-  AdminPayment,
   AdminPopup,
   AdminSubscriber,
   AdminReturn,
@@ -20,7 +18,11 @@ import type { PromoFormData } from "@/lib/admin/promo-validate";
 import type { PopupFormData } from "@/lib/admin/popup-validate";
 import { ICONS } from "@/components/admin/shared";
 import { OverviewView } from "@/components/admin/overview-view";
-import { OrdersView, type OrdersTab } from "@/components/admin/orders-view";
+import {
+  OrdersView,
+  type OrdersListState,
+  type OrdersTab,
+} from "@/components/admin/orders-view";
 import { OrderDetailView } from "@/components/admin/order-detail-view";
 import { InventoryView } from "@/components/admin/inventory-view";
 import { CategoriesView } from "@/components/admin/categories-view";
@@ -85,16 +87,30 @@ export function AdminClient({
   const [confirmDiscard, setConfirmDiscard] = useState<null | (() => void)>(null);
 
   // Live, editable copies so status updates + inventory edits re-render in place.
+  // `orders` starts as the Overview's attention list and gains every order
+  // opened from a page of the Orders tab, so the detail view can find it.
   const [orders, setOrders] = useState<AdminOrder[]>(data.orders);
   const [products, setProducts] = useState<AdminProduct[]>(data.products);
   // Held in state, not read from `data`, so a category added here is selectable
   // in the product form immediately — without a page reload.
   const [categories, setCategories] = useState<AdminCategory[]>(data.categories);
-  const [returns, setReturns] = useState<AdminReturn[]>(data.returns);
   const [promos, setPromos] = useState<AdminPromo[]>(data.promos);
   const [popups, setPopups] = useState<AdminPopup[]>(data.popups);
   const [subscribers, setSubscribers] = useState<AdminSubscriber[]>(data.subscribers);
-  const [payments, setPayments] = useState<AdminPayment[]>(data.payments);
+  // Seeded from database counts; each list reports fresh ones as it loads.
+  const [badges, setBadges] = useState(data.badges);
+  const setOrdersBadge = useCallback(
+    (n: number) => setBadges((b) => ({ ...b, ordersNeedingAction: n })),
+    [],
+  );
+  const setPaymentsBadge = useCallback(
+    (n: number) => setBadges((b) => ({ ...b, paymentsToReview: n })),
+    [],
+  );
+  const setReturnsBadge = useCallback(
+    (n: number) => setBadges((b) => ({ ...b, openReturns: n })),
+    [],
+  );
 
   // Toast
   const [toast, setToast] = useState<{ msg: string; id: number } | null>(null);
@@ -113,18 +129,31 @@ export function AdminClient({
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [view]);
 
-  // Which tab Orders opens on. Every way into Orders goes through goto, so a
-  // link that asked for Preorders does not leave the next visit filtered.
-  const [ordersTab, setOrdersTab] = useState<OrdersTab>("All");
+  // What the Orders tab shows. Every way into Orders goes through goto, which
+  // starts it fresh, so a link that asked for Preorders does not leave the next
+  // visit filtered. Back from an order keeps it, so you land on the same page.
+  const [ordersList, setOrdersList] = useState<OrdersListState>({
+    tab: "All",
+    query: "",
+    page: 1,
+  });
+  // Remounts the Orders view on goto, so its search box clears with the state.
+  const [ordersKey, setOrdersKey] = useState(0);
   const goto = useCallback((v: View, tab: OrdersTab = "All") => {
-    setOrdersTab(tab);
+    setOrdersList({ tab, query: "", page: 1 });
+    setOrdersKey((k) => k + 1);
     setView(v);
-  }, []);
+  }, [setOrdersList, setOrdersKey, setView]);
 
-  const openOrder = useCallback((id: string) => {
-    setSelectedOrderId(id);
+  const openOrder = useCallback((order: AdminOrder) => {
+    setOrders((prev) =>
+      prev.some((o) => o.id === order.id)
+        ? prev.map((o) => (o.id === order.id ? order : o))
+        : [...prev, order],
+    );
+    setSelectedOrderId(order.id);
     setView("order-detail");
-  }, []);
+  }, [setOrders, setSelectedOrderId, setView]);
 
   // --- Mutations ------------------------------------------------------------
   const updateOrderStatus = useCallback(
@@ -136,12 +165,16 @@ export function AdminClient({
           body: JSON.stringify({ orderId: id, status }),
         });
         if (!res.ok) throw new Error();
+        const needsAction = status === "Pending" || status === "Processing";
+        const before = orders.find((o) => o.id === id);
+        if (before && before.needsAction !== needsAction) {
+          setBadges((b) => ({
+            ...b,
+            ordersNeedingAction: b.ordersNeedingAction + (needsAction ? 1 : -1),
+          }));
+        }
         setOrders((prev) =>
-          prev.map((o) =>
-            o.id === id
-              ? { ...o, status, needsAction: status === "Pending" || status === "Processing" }
-              : o,
-          ),
+          prev.map((o) => (o.id === id ? { ...o, status, needsAction } : o)),
         );
         showToast(`Order updated to ${status}`);
         return true;
@@ -150,7 +183,7 @@ export function AdminClient({
         return false;
       }
     },
-    [showToast],
+    [showToast, orders],
   );
 
   const markOrderPaid = useCallback(
@@ -413,7 +446,11 @@ export function AdminClient({
   );
 
   const updateReturn = useCallback(
-    async (id: string, status: AdminReturn["status"], resolution: string): Promise<boolean> => {
+    async (
+      id: string,
+      status: AdminReturn["status"],
+      resolution: string,
+    ): Promise<{ status: AdminReturn["status"]; resolution: string | null } | null> => {
       try {
         const res = await fetch("/api/admin/returns", {
           method: "PATCH",
@@ -422,18 +459,11 @@ export function AdminClient({
         });
         const json = await res.json();
         if (!res.ok) throw new Error(json.error);
-        setReturns((prev) =>
-          prev.map((r) =>
-            r.id === id
-              ? { ...r, status: json.request.status, resolution: json.request.resolution }
-              : r,
-          ),
-        );
         showToast(`${json.request.reference} marked ${String(json.request.status).toLowerCase()}`);
-        return true;
+        return { status: json.request.status, resolution: json.request.resolution };
       } catch (e) {
         showToast(e instanceof Error && e.message ? e.message : "Couldn't update the return.");
-        return false;
+        return null;
       }
     },
     [showToast],
@@ -484,15 +514,15 @@ export function AdminClient({
 
   // --- Bank transfers -------------------------------------------------------
 
-  // Both actions patch the one row rather than refetching: the response
-  // carries the new status, and the queue is otherwise unchanged.
+  // Resolves to the new payment status; the Payments view patches its row with
+  // it rather than refetching, since the queue is otherwise unchanged.
   const reviewPayment = useCallback(
     async (
       orderId: string,
       action: "confirm" | "reject",
       reason?: string,
       notes?: string,
-    ): Promise<boolean> => {
+    ): Promise<string | null> => {
       try {
         const res = await fetch("/api/admin/payments", {
           method: "PATCH",
@@ -502,17 +532,6 @@ export function AdminClient({
         const json = await res.json();
         if (!res.ok) throw new Error(json.error);
         const next = json.paymentStatus as string;
-        setPayments((prev) =>
-          prev.map((p) =>
-            p.orderId === orderId
-              ? {
-                  ...p,
-                  paymentStatus: next,
-                  rejectionReason: action === "reject" ? (reason ?? null) : null,
-                }
-              : p,
-          ),
-        );
         // The order's fulfilment status moved too, so keep the Orders tab honest.
         if (action === "confirm") {
           setOrders((prev) =>
@@ -522,12 +541,12 @@ export function AdminClient({
           );
         }
         showToast(action === "confirm" ? "Payment confirmed" : "Payment rejected");
-        return true;
+        return next;
       } catch (e) {
         showToast(
           e instanceof Error && e.message ? e.message : "Couldn't update that payment.",
         );
-        return false;
+        return null;
       }
     },
     [showToast],
@@ -632,17 +651,15 @@ export function AdminClient({
   }, [products]);
 
   const sidebarActive: View = view === "order-detail" ? "orders" : view;
-  const ordersBadge = orders.filter((o) => o.needsAction).length;
+  const ordersBadge = badges.ordersNeedingAction;
   // Only what needs restocking: preorder and digital products hold no stock.
   const lowStockBadge = products.filter(
     (p) => p.status === "Low stock" || p.status === "Out of stock",
   ).length;
   // Receipts a customer has uploaded and an admin has not yet checked against
   // the bank account — the same set the Payments view's "review" filter shows.
-  const paymentsBadge = payments.filter((p) => p.paymentStatus === "PAYMENT_SUBMITTED").length;
-  const returnsBadge = returns.filter(
-    (r) => r.status === "REQUESTED" || r.status === "APPROVED",
-  ).length;
+  const paymentsBadge = badges.paymentsToReview;
+  const returnsBadge = badges.openReturns;
   const selectedOrder = orders.find((o) => o.id === selectedOrderId) ?? null;
 
   return (
@@ -741,11 +758,19 @@ export function AdminClient({
               onSeePreorders={() => goto("orders", "Preorders")}
             />
           )}
-          {view === "orders" && <OrdersView orders={orders} onOpenOrder={openOrder} initialTab={ordersTab} />}
+          {view === "orders" && (
+            <OrdersView
+              key={ordersKey}
+              state={ordersList}
+              onStateChange={setOrdersList}
+              onOpenOrder={openOrder}
+              onNeedsAction={setOrdersBadge}
+            />
+          )}
           {view === "order-detail" && (
             <OrderDetailView
               order={selectedOrder}
-              onBack={() => goto("orders")}
+              onBack={() => setView("orders")}
               onUpdateStatus={updateOrderStatus}
               onMarkPaid={markOrderPaid}
             />
@@ -771,7 +796,7 @@ export function AdminClient({
             />
           )}
           {view === "returns" && (
-            <AdminReturnsView returns={returns} onUpdate={updateReturn} />
+            <AdminReturnsView onUpdate={updateReturn} onOpenCount={setReturnsBadge} />
           )}
           {view === "promos" && (
             <PromosView
@@ -794,7 +819,7 @@ export function AdminClient({
           )}
           {view === "payments" && (
             <PaymentsView
-              payments={payments}
+              onNeedsReview={setPaymentsBadge}
               onConfirm={(orderId) => reviewPayment(orderId, "confirm")}
               onReject={(orderId, reason, notes) =>
                 reviewPayment(orderId, "reject", reason, notes)

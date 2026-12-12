@@ -4,8 +4,10 @@ import { sweepExpiredOrders } from "@/lib/checkout/expire-orders";
 import type {
   FulfillmentStatus,
   PaymentStatus,
+  Prisma,
   ReturnStatus,
 } from "@/generated/prisma/client";
+import { NEEDS_ACTION_WHERE, OPEN_RETURNS_WHERE } from "@/lib/admin/list-filters";
 import type { AdminOrderStatus } from "@/lib/admin/status";
 import { resolveShipTo, type OrderShipTo } from "@/lib/account/ship-to";
 import { customerName } from "@/lib/admin/customer-name";
@@ -278,12 +280,23 @@ export type TopProduct = {
   pct: number;
 };
 
+export type AdminBadges = {
+  ordersNeedingAction: number;
+  paymentsToReview: number;
+  openReturns: number;
+};
+
 export type AdminData = {
   overviewKpis: Kpi[];
   analyticsKpis: Kpi[];
   trend: TrendPoint[];
   categorySales: CategorySale[];
   channels: Channel[];
+  /**
+   * Orders waiting on the owner (Pending or Processing), newest first, for the
+   * Overview. The Orders, Payments and Returns tabs page through their own
+   * rows via the admin API instead of loading them here.
+   */
   orders: AdminOrder[];
   products: AdminProduct[];
   topProducts: TopProduct[];
@@ -291,9 +304,8 @@ export type AdminData = {
   promos: AdminPromo[];
   popups: AdminPopup[];
   subscribers: AdminSubscriber[];
-  /** Bank transfer orders, newest first. Empty until one is placed. */
-  payments: AdminPayment[];
-  returns: AdminReturn[];
+  /** Sidebar counts, from the database rather than any one page of rows. */
+  badges: AdminBadges;
   /**
    * Admin activity log. Empty for a plain ADMIN — the owner restricted this to
    * SUPERADMIN, and it is filtered at the query rather than hidden in the UI so
@@ -455,11 +467,161 @@ function pctChange(current: number, prior: number): number | null {
 }
 
 // -----------------------------------------------------------------------------
+// Row shapes shared by the full admin load and the paged lists (admin-lists.ts)
+// -----------------------------------------------------------------------------
+
+export const ORDER_INCLUDE = {
+  user: { select: { name: true, firstName: true, lastName: true, email: true } },
+  orderItems: {
+    include: {
+      product: {
+        select: {
+          name: true,
+          slug: true,
+          isDigital: true,
+          images: { orderBy: { position: "asc" }, take: 1, select: { imageUrl: true } },
+        },
+      },
+      variant: { select: { value: true } },
+    },
+  },
+} satisfies Prisma.OrderInclude;
+
+export function toAdminOrder(
+  o: Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>,
+): AdminOrder {
+  const subtotal = Number(o.subtotal);
+  const shippingFee = Number(o.shippingCost);
+  const total = Number(o.total);
+  const discount = Math.max(0, Number((subtotal + shippingFee - total).toFixed(2)));
+  const status = deriveStatus(o.fulfillmentStatus, o.paymentStatus);
+  const name = customerName(o.user);
+
+  return {
+    id: o.id,
+    orderNumber: o.orderNumber,
+    status,
+    date: shortDate.format(o.createdAt),
+    customer: { name, email: o.user.email, initials: initials(name) },
+    shipTo: resolveShipTo(o),
+    channel: channelFor(o.paymentMethod),
+    delivery: deliveryFor(o.notes),
+    paymentMethod: o.paymentMethod ?? "Not recorded",
+    subtotal,
+    shippingFee,
+    discount,
+    total,
+    needsAction: status === "Pending" || status === "Processing",
+    paymentStatus: o.paymentStatus,
+    hasDigital: o.orderItems.some((it) => it.product.isDigital),
+    hasPreorder: o.orderItems.some((it) => it.isPreorder),
+    items: o.orderItems.map((it) => {
+      const price = Number(it.price);
+      return {
+        id: it.id,
+        name: it.product.name,
+        slug: it.product.slug,
+        variant: it.variant?.value ?? null,
+        qty: it.quantity,
+        price,
+        lineTotal: Number((price * it.quantity).toFixed(2)),
+        img: it.product.images[0]?.imageUrl ?? null,
+        isPreorder: it.isPreorder,
+      };
+    }),
+  };
+}
+
+export const PAYMENT_SELECT = {
+  id: true,
+  orderNumber: true,
+  total: true,
+  paymentStatus: true,
+  paymentExpiresAt: true,
+  paymentRejectionReason: true,
+  createdAt: true,
+  shipName: true,
+  user: { select: { name: true, firstName: true, lastName: true } },
+  paymentReceipts: {
+    orderBy: { uploadedAt: "desc" },
+    select: { id: true, status: true, uploadedAt: true },
+  },
+} satisfies Prisma.OrderSelect;
+
+export function toAdminPayment(
+  o: Prisma.OrderGetPayload<{ select: typeof PAYMENT_SELECT }>,
+): AdminPayment {
+  return {
+    orderId: o.id,
+    orderNumber: o.orderNumber,
+    // The name the order actually shipped under, falling back to the
+    // account — an order placed for someone else shows the right person.
+    customer:
+      o.shipName ||
+      o.user?.name ||
+      [o.user?.firstName, o.user?.lastName].filter(Boolean).join(" ") ||
+      "Not recorded",
+    amount: Number(o.total),
+    paymentStatus: o.paymentStatus,
+    expiresAt: o.paymentExpiresAt ? o.paymentExpiresAt.toISOString() : null,
+    rejectionReason: o.paymentRejectionReason,
+    placedLabel: o.createdAt.toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    }),
+    receipts: o.paymentReceipts.map((r) => ({
+      id: r.id,
+      status: r.status,
+      uploadedLabel: r.uploadedAt.toLocaleString("en-GB", {
+        day: "numeric",
+        month: "short",
+        hour: "numeric",
+        minute: "2-digit",
+      }),
+    })),
+  };
+}
+
+export const RETURN_INCLUDE = {
+  order: { select: { orderNumber: true } },
+  user: { select: { name: true, firstName: true, lastName: true, email: true } },
+  orderItem: {
+    select: {
+      product: { select: { name: true } },
+      variant: { select: { value: true } },
+    },
+  },
+} satisfies Prisma.ReturnRequestInclude;
+
+export function toAdminReturn(
+  r: Prisma.ReturnRequestGetPayload<{ include: typeof RETURN_INCLUDE }>,
+): AdminReturn {
+  return {
+    id: r.id,
+    reference: r.reference,
+    status: r.status,
+    orderNumber: r.order.orderNumber,
+    customerName: customerName(r.user),
+    customerEmail: r.user.email,
+    itemName: r.orderItem.product.name,
+    variant: r.orderItem.variant?.value ?? null,
+    reason: r.reason,
+    notes: r.notes,
+    resolution: r.resolution,
+    dateLabel: shortDate.format(r.createdAt),
+  };
+}
+
+// -----------------------------------------------------------------------------
 // Main query
 // -----------------------------------------------------------------------------
 
 /** Most recent audit rows shown on the Activity screen. */
 const AUDIT_PAGE_SIZE = 200;
+
+/** The Overview lists at most this many orders needing attention. */
+const OVERVIEW_ATTENTION_LIMIT = 6;
 
 const dateTime = new Intl.DateTimeFormat("en-US", {
   month: "short",
@@ -491,16 +653,17 @@ export async function getAdminData(
 
   const [
     lightOrders,
-    recentOrderRows,
+    attentionOrderRows,
     itemRows,
     productRows,
     sold30Rows,
     categoryRows,
     promoRows,
-    paymentRows,
+    ordersNeedingAction,
+    paymentsToReview,
+    openReturns,
     subscriberRows,
     auditRows,
-    returnRows,
     preorderCounts,
     popupRows,
   ] = await Promise.all([
@@ -513,26 +676,13 @@ export async function getAdminData(
         paymentStatus: true,
       },
     }),
-    // Recent orders for the Orders table + detail view.
+    // Orders waiting on the owner, for the Overview's attention list. The
+    // Orders tab pages through everything itself (admin-lists.ts).
     prisma.order.findMany({
+      where: NEEDS_ACTION_WHERE,
       orderBy: { createdAt: "desc" },
-      take: 80,
-      include: {
-        user: { select: { name: true, firstName: true, lastName: true, email: true } },
-        orderItems: {
-          include: {
-            product: {
-              select: {
-                name: true,
-                slug: true,
-                isDigital: true,
-                images: { orderBy: { position: "asc" }, take: 1, select: { imageUrl: true } },
-              },
-            },
-            variant: { select: { value: true } },
-          },
-        },
-      },
+      take: OVERVIEW_ATTENTION_LIMIT,
+      include: ORDER_INCLUDE,
     }),
     // Every line item — powers category sales, top products, units, product revenue.
     prisma.orderItem.findMany({
@@ -607,33 +757,11 @@ export async function getAdminData(
       orderBy: { createdAt: "desc" },
       include: { excludedCategories: { select: { id: true } } },
     }),
-    // Bank transfer orders for the Payments queue. Selected by payment status
-    // rather than by paymentMethod, because the method is a display string
-    // while these statuses are only ever reached by a bank transfer.
-    prisma.order.findMany({
-      where: {
-        paymentStatus: {
-          in: ["AWAITING_PAYMENT", "PAYMENT_SUBMITTED", "REJECTED", "EXPIRED"],
-        },
-      },
-      orderBy: { createdAt: "desc" },
-      take: 100,
-      select: {
-        id: true,
-        orderNumber: true,
-        total: true,
-        paymentStatus: true,
-        paymentExpiresAt: true,
-        paymentRejectionReason: true,
-        createdAt: true,
-        shipName: true,
-        user: { select: { name: true, firstName: true, lastName: true } },
-        paymentReceipts: {
-          orderBy: { uploadedAt: "desc" },
-          select: { id: true, status: true, uploadedAt: true },
-        },
-      },
-    }),
+    // Sidebar badges. Counted in the database so they hold however many
+    // orders there are; the lists themselves are paged (admin-lists.ts).
+    prisma.order.count({ where: NEEDS_ACTION_WHERE }),
+    prisma.order.count({ where: { paymentStatus: "PAYMENT_SUBMITTED" } }),
+    prisma.returnRequest.count({ where: OPEN_RETURNS_WHERE }),
     // Newsletter list for the Subscribers view. Newest first, and unsubscribed
     // rows are included — the view has to show them so an address can be
     // resubscribed or cleared out.
@@ -654,20 +782,6 @@ export async function getAdminData(
           take: AUDIT_PAGE_SIZE,
         })
       : Promise.resolve([]),
-    // Return requests, newest first — the Returns view's queue.
-    prisma.returnRequest.findMany({
-      orderBy: { createdAt: "desc" },
-      include: {
-        order: { select: { orderNumber: true } },
-        user: { select: { name: true, firstName: true, lastName: true, email: true } },
-        orderItem: {
-          select: {
-            product: { select: { name: true } },
-            variant: { select: { value: true } },
-          },
-        },
-      },
-    }),
     loadPreorderCounts(),
     // Popups for the Popups view, newest first.
     prisma.popup.findMany({ orderBy: { createdAt: "desc" }, select: POPUP_SELECT }),
@@ -890,49 +1004,8 @@ export async function getAdminData(
     },
   ];
 
-  // --- Orders table ---------------------------------------------------------
-  const orders: AdminOrder[] = recentOrderRows.map((o) => {
-    const subtotal = Number(o.subtotal);
-    const shippingFee = Number(o.shippingCost);
-    const total = Number(o.total);
-    const discount = Math.max(0, Number((subtotal + shippingFee - total).toFixed(2)));
-    const status = deriveStatus(o.fulfillmentStatus, o.paymentStatus);
-    const name = customerName(o.user);
-
-    return {
-      id: o.id,
-      orderNumber: o.orderNumber,
-      status,
-      date: shortDate.format(o.createdAt),
-      customer: { name, email: o.user.email, initials: initials(name) },
-      shipTo: resolveShipTo(o),
-      channel: channelFor(o.paymentMethod),
-      delivery: deliveryFor(o.notes),
-      paymentMethod: o.paymentMethod ?? "Not recorded",
-      subtotal,
-      shippingFee,
-      discount,
-      total,
-      needsAction: status === "Pending" || status === "Processing",
-      paymentStatus: o.paymentStatus,
-      hasDigital: o.orderItems.some((it) => it.product.isDigital),
-      hasPreorder: o.orderItems.some((it) => it.isPreorder),
-      items: o.orderItems.map((it) => {
-        const price = Number(it.price);
-        return {
-          id: it.id,
-          name: it.product.name,
-          slug: it.product.slug,
-          variant: it.variant?.value ?? null,
-          qty: it.quantity,
-          price,
-          lineTotal: Number((price * it.quantity).toFixed(2)),
-          img: it.product.images[0]?.imageUrl ?? null,
-          isPreorder: it.isPreorder,
-        };
-      }),
-    };
-  });
+  // --- Overview attention list --------------------------------------------
+  const orders: AdminOrder[] = attentionOrderRows.map(toAdminOrder);
 
   // --- Acquisition channels (est. — no traffic source) ----------------------
   const channels: Channel[] = [
@@ -964,36 +1037,7 @@ export async function getAdminData(
       excludedCategoryIds: p.excludedCategories.map((c) => c.id),
       expiresAt: p.expiresAt ? p.expiresAt.toISOString() : null,
     })),
-    payments: paymentRows.map((o) => ({
-      orderId: o.id,
-      orderNumber: o.orderNumber,
-      // The name the order actually shipped under, falling back to the
-      // account — an order placed for someone else shows the right person.
-      customer:
-        o.shipName ||
-        o.user?.name ||
-        [o.user?.firstName, o.user?.lastName].filter(Boolean).join(" ") ||
-        "Not recorded",
-      amount: Number(o.total),
-      paymentStatus: o.paymentStatus,
-      expiresAt: o.paymentExpiresAt ? o.paymentExpiresAt.toISOString() : null,
-      rejectionReason: o.paymentRejectionReason,
-      placedLabel: o.createdAt.toLocaleDateString("en-GB", {
-        day: "numeric",
-        month: "short",
-        year: "numeric",
-      }),
-      receipts: o.paymentReceipts.map((r) => ({
-        id: r.id,
-        status: r.status,
-        uploadedLabel: r.uploadedAt.toLocaleString("en-GB", {
-          day: "numeric",
-          month: "short",
-          hour: "numeric",
-          minute: "2-digit",
-        }),
-      })),
-    })),
+    badges: { ordersNeedingAction, paymentsToReview, openReturns },
     popups: popupRows.map(toAdminPopup),
     subscribers: subscriberRows.map((s) => ({
       id: s.id,
@@ -1011,20 +1055,6 @@ export async function getAdminData(
       summary: a.summary,
       ip: a.ip,
       timeLabel: dateTime.format(a.createdAt),
-    })),
-    returns: returnRows.map((r) => ({
-      id: r.id,
-      reference: r.reference,
-      status: r.status,
-      orderNumber: r.order.orderNumber,
-      customerName: customerName(r.user),
-      customerEmail: r.user.email,
-      itemName: r.orderItem.product.name,
-      variant: r.orderItem.variant?.value ?? null,
-      reason: r.reason,
-      notes: r.notes,
-      resolution: r.resolution,
-      dateLabel: shortDate.format(r.createdAt),
     })),
   };
 }

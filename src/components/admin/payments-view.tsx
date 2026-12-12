@@ -1,9 +1,12 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import type { AdminPayment } from "@/lib/queries/admin";
+import type { PaymentsPage } from "@/lib/queries/admin-lists";
+import { ADMIN_PAGE_SIZE, type PaymentFilter } from "@/lib/admin/list-filters";
 import { REJECTION_REASONS, timeRemaining } from "@/lib/checkout/bank-transfer";
-import { btnOutline, btnSolid, cardPadded, ICONS } from "@/components/admin/shared";
+import { btnOutline, btnSolid, cardPadded, ICONS, Pagination } from "@/components/admin/shared";
+import { useAdminPage } from "@/components/admin/use-admin-page";
 
 // The bank transfer review queue.
 //
@@ -20,16 +23,14 @@ const PILL: Record<string, string> = {
   EXPIRED: "text-ink-faint border-white/12 bg-white/[0.05]",
 };
 
-const FILTERS = [
+const FILTERS: { key: PaymentFilter; label: string }[] = [
   { key: "review", label: "Needs review" },
   { key: "PAYMENT_SUBMITTED", label: "Submitted" },
   { key: "AWAITING_PAYMENT", label: "Awaiting" },
   { key: "REJECTED", label: "Rejected" },
   { key: "EXPIRED", label: "Expired" },
   { key: "all", label: "All" },
-] as const;
-
-type FilterKey = (typeof FILTERS)[number]["key"];
+];
 
 const money = (n: number) =>
   `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -38,36 +39,54 @@ const pretty = (status: string) =>
   status.charAt(0) + status.slice(1).toLowerCase().replace(/_/g, " ");
 
 export function PaymentsView({
-  payments,
   onConfirm,
   onReject,
+  onNeedsReview,
 }: {
-  payments: AdminPayment[];
-  onConfirm: (orderId: string) => Promise<boolean>;
-  onReject: (orderId: string, reason: string, notes: string) => Promise<boolean>;
+  /** Resolve to the order's new payment status, or null if it failed. */
+  onConfirm: (orderId: string) => Promise<string | null>;
+  onReject: (orderId: string, reason: string, notes: string) => Promise<string | null>;
+  /** Reports the live "needs review" count, for the sidebar badge. */
+  onNeedsReview: (count: number) => void;
 }) {
-  const [filter, setFilter] = useState<FilterKey>("review");
+  const [filter, setFilter] = useState<PaymentFilter>("review");
+  const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState<AdminPayment | null>(null);
   const [rejecting, setRejecting] = useState<AdminPayment | null>(null);
   const [reason, setReason] = useState<string>(REJECTION_REASONS[0]);
   const [notes, setNotes] = useState("");
 
-  const needsReview = useMemo(
-    () => payments.filter((p) => p.paymentStatus === "PAYMENT_SUBMITTED").length,
-    [payments],
+  const { data, loading, failed, reload, update } = useAdminPage<PaymentsPage>(
+    `/api/admin/payments?filter=${filter}&page=${page}`,
   );
+  const shown = data?.rows ?? [];
+  const needsReview = data?.needsReview ?? 0;
 
-  const shown = useMemo(() => {
-    if (filter === "all") return payments;
-    if (filter === "review") return payments.filter((p) => p.paymentStatus === "PAYMENT_SUBMITTED");
-    return payments.filter((p) => p.paymentStatus === filter);
-  }, [payments, filter]);
+  useEffect(() => {
+    if (data) onNeedsReview(data.needsReview);
+  }, [data, onNeedsReview]);
+
+  // The reviewed row stays on screen with its new status rather than vanishing
+  // from "Needs review", so you can see what you just did.
+  const applyReview = (orderId: string, next: string, rejectionReason: string | null) =>
+    update((d) => {
+      const before = d.rows.find((p) => p.orderId === orderId);
+      const leftQueue = before?.paymentStatus === "PAYMENT_SUBMITTED" && next !== "PAYMENT_SUBMITTED";
+      return {
+        ...d,
+        needsReview: d.needsReview - (leftQueue ? 1 : 0),
+        rows: d.rows.map((p) =>
+          p.orderId === orderId ? { ...p, paymentStatus: next, rejectionReason } : p,
+        ),
+      };
+    });
 
   const doConfirm = async () => {
     if (!confirming) return;
     setBusy(true);
-    await onConfirm(confirming.orderId);
+    const next = await onConfirm(confirming.orderId);
+    if (next) applyReview(confirming.orderId, next, null);
     setBusy(false);
     setConfirming(null);
   };
@@ -75,7 +94,8 @@ export function PaymentsView({
   const doReject = async () => {
     if (!rejecting) return;
     setBusy(true);
-    await onReject(rejecting.orderId, reason, notes);
+    const next = await onReject(rejecting.orderId, reason, notes);
+    if (next) applyReview(rejecting.orderId, next, reason);
     setBusy(false);
     setRejecting(null);
     setNotes("");
@@ -109,7 +129,10 @@ export function PaymentsView({
             <button
               key={f.key}
               type="button"
-              onClick={() => setFilter(f.key)}
+              onClick={() => {
+                setFilter(f.key);
+                setPage(1);
+              }}
               className={
                 "py-2 px-3.5 rounded-full cursor-pointer font-sans text-[11px] font-bold " +
                 "tracking-[0.12em] uppercase transition-colors duration-200 border " +
@@ -126,14 +149,21 @@ export function PaymentsView({
       </div>
 
       <div className={cardPadded}>
-        {shown.length === 0 ? (
+        {failed && !data ? (
           <p className="font-sans text-[14px] text-ink-dim m-0">
-            {payments.length === 0
-              ? "No bank transfer orders yet."
-              : "Nothing matches that filter."}
+            Couldn&apos;t load payments.{" "}
+            <button type="button" onClick={reload} className="text-blush underline cursor-pointer bg-transparent border-0 p-0">
+              Try again
+            </button>
+          </p>
+        ) : !data ? (
+          <p className="font-sans text-[14px] text-ink-dim m-0">Loading payments…</p>
+        ) : shown.length === 0 ? (
+          <p className="font-sans text-[14px] text-ink-dim m-0">
+            {filter === "all" ? "No bank transfer orders yet." : "Nothing matches that filter."}
           </p>
         ) : (
-          <div className="flex flex-col">
+          <div aria-busy={loading} className={"flex flex-col transition-opacity " + (loading ? "opacity-50" : "")}>
             {shown.map((p, i) => {
               const latest = p.receipts[0];
               return (
@@ -215,6 +245,29 @@ export function PaymentsView({
           </div>
         )}
       </div>
+
+      {data && (
+        <Pagination
+          page={data.page}
+          pageCount={data.pageCount}
+          total={data.total}
+          pageSize={ADMIN_PAGE_SIZE}
+          noun="payments"
+          onPage={(p) => {
+            setPage(p);
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          disabled={loading}
+        />
+      )}
+      {failed && data && (
+        <p className="font-sans text-[12px] text-pink m-0">
+          Couldn&apos;t load that page.{" "}
+          <button type="button" onClick={reload} className="text-blush underline cursor-pointer bg-transparent border-0 p-0">
+            Try again
+          </button>
+        </p>
+      )}
 
       {/* Confirm — deliberately a dialog. This is the step that says money arrived. */}
       {confirming && (

@@ -471,3 +471,64 @@ export const ICONS: Record<string, ReactNode> = {
     </Svg>
   ),
 };
+
+// --- Pagination --------------------------------------------------------------
+
+/** "Showing 51–100 of 132 orders", with Previous/Next when there is more than one page. */
+export function Pagination({
+  page,
+  pageCount,
+  total,
+  pageSize,
+  noun,
+  onPage,
+  disabled = false,
+}: {
+  page: number;
+  pageCount: number;
+  total: number;
+  pageSize: number;
+  /** Plural, e.g. "orders". */
+  noun: string;
+  onPage: (page: number) => void;
+  disabled?: boolean;
+}) {
+  if (total === 0) return null;
+  const first = (page - 1) * pageSize + 1;
+  const last = Math.min(page * pageSize, total);
+  const pageBtn = btnOutline + " py-2 px-3.5 disabled:opacity-40 disabled:cursor-not-allowed";
+
+  return (
+    <nav
+      aria-label={`${noun} pages`}
+      className="flex flex-wrap items-center justify-between gap-3 font-sans text-[12px] text-ink-faint"
+    >
+      <span aria-live="polite">
+        Showing {first}–{last} of {total.toLocaleString("en-US")} {noun}
+      </span>
+      {pageCount > 1 && (
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className={pageBtn}
+            disabled={disabled || page <= 1}
+            onClick={() => onPage(page - 1)}
+          >
+            ‹ Prev
+          </button>
+          <span className="px-1 text-ink-dim">
+            Page {page} of {pageCount}
+          </span>
+          <button
+            type="button"
+            className={pageBtn}
+            disabled={disabled || page >= pageCount}
+            onClick={() => onPage(page + 1)}
+          >
+            Next ›
+          </button>
+        </div>
+      )}
+    </nav>
+  );
+}
